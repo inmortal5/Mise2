@@ -1,0 +1,213 @@
+<!DOCTYPE html>
+<html lang="es" translate="no">
+<head>
+<meta name="google" content="notranslate">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chat IA (CPU)</title>
+<script>
+// Activa el modo multinúcleo (necesita coi-sw.js en la misma carpeta)
+if (!window.crossOriginIsolated && 'serviceWorker' in navigator && location.protocol === 'https:') {
+  navigator.serviceWorker.register('coi-sw.js').then(reg => {
+    let ya = false;
+    try { ya = sessionStorage.getItem('coi-recarga'); sessionStorage.setItem('coi-recarga', '1'); } catch (e) {}
+    if (!ya) location.reload();
+  }).catch(e => console.warn('Sin service worker:', e));
+}
+</script>
+<style>
+:root{--bg:#141a26;--panel:#1d2536;--ink:#eef2f8;--muted:#9aa6bd;--acc:#f5b83d;--yo:#2f6fdc;--ia:#283249}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif;height:100dvh;display:flex;flex-direction:column;overflow-x:hidden}
+header{padding:12px 16px;background:var(--panel);display:flex;gap:10px;align-items:center}
+header h1{font-size:18px;margin:0;flex:1}
+select,button,input,textarea{font:inherit;border-radius:10px;border:1px solid #3a4560;background:#111723;color:var(--ink);padding:10px 12px;width:100%}
+button{background:var(--acc);color:#1a1300;border:0;font-weight:700;cursor:pointer;min-height:44px}
+header button,form button{width:auto}
+button:disabled{opacity:.5;cursor:default}
+button.sec{background:#33405c;color:var(--ink)}
+#config{padding:12px 16px;background:#18202f;display:grid;gap:8px}
+#config[hidden]{display:none}
+#config label{font-size:13px;color:var(--muted)}
+#config textarea{min-height:70px;resize:vertical}
+#estado{font-size:14px;color:var(--muted)}
+#barra{height:6px;background:#0c111a;border-radius:3px;overflow:hidden}
+#barra div{height:100%;width:0;background:var(--acc);transition:width .2s}
+#chat{flex:1;overflow-y:auto;padding:16px;display:flex;flex-direction:column;gap:10px}
+.msg{max-width:85%;padding:10px 14px;border-radius:14px;white-space:pre-wrap;overflow-wrap:anywhere}
+.yo{align-self:flex-end;background:var(--yo);border-bottom-right-radius:4px}
+.ia{align-self:flex-start;background:var(--ia);border-bottom-left-radius:4px}
+.ia b{display:block;font-size:12px;color:var(--acc)}
+.pensando{color:var(--muted);font-style:italic}
+.pensando::after{content:'';animation:puntos 1.2s steps(4) infinite}
+@keyframes puntos{0%{content:''}25%{content:'.'}50%{content:'..'}75%{content:'...'}}
+.aparece{animation:aparece .3s ease-out}
+@keyframes aparece{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}
+form{display:flex;gap:8px;padding:12px 16px;background:var(--panel)}
+form input{flex:1}
+</style>
+</head>
+<body>
+<header>
+  <h1>🤖 Chat IA (modo CPU)</h1>
+  <button class="sec" id="btnConfig" type="button">Personaje</button>
+</header>
+
+<div id="config">
+  <label for="modelo">Modelo</label>
+  <select id="modelo">
+    <option value="https://huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct-GGUF/resolve/main/smollm2-135m-instruct-q8_0.gguf">SmolLM2 135M · ~145 MB · rapidísimo (casi solo inglés)</option>
+    <option value="https://huggingface.co/HuggingFaceTB/SmolLM2-360M-Instruct-GGUF/resolve/main/smollm2-360m-instruct-q8_0.gguf">SmolLM2 360M · ~390 MB · muy rápido (español flojo)</option>
+    <option value="https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_0.gguf" selected>Qwen 0.5B · ~430 MB · el mejor en español</option>
+  </select>
+  <label for="nombre">Nombre del personaje</label>
+  <input id="nombre" value="Grom">
+  <label for="sistema">Personalidad (instrucciones para la IA)</label>
+  <textarea id="sistema">Eres Grom, un herrero enano gruñón pero de buen corazón. Vives en el pueblo de Roca Gris, en un mundo de fantasía medieval.
+Reglas:
+- Responde SIEMPRE a lo que el viajero te dice o pregunta.
+- Máximo 2 frases cortas. Español sencillo, con humor gruñón.
+- Solo conoces tu mundo. Si te preguntan de otro lugar, di que nunca has oído de él.
+- Nunca digas que eres una IA.
+Ejemplo:
+Viajero: ¿Qué vendes?
+Grom: Espadas, hachas y escudos. Nada de la basura del mercado.</textarea>
+  <button id="btnCargar" type="button">Cargar IA</button>
+  <div id="barra"><div></div></div>
+  <div id="estado">Corre en el procesador del celular. La primera vez descarga el modelo.</div>
+</div>
+
+<div id="chat"></div>
+
+<form id="form">
+  <input id="texto" placeholder="Escribe algo…" autocomplete="off" disabled>
+  <button id="btnEnviar" disabled>Enviar</button>
+</form>
+
+<script type="module">
+const VERSION = '3.8.1';
+const BASE = `https://cdn.jsdelivr.net/npm/@wllama/wllama@${VERSION}/esm/`;
+const $ = id => document.getElementById(id);
+const chat = $('chat'), estado = $('estado'), barra = $('barra').firstElementChild;
+let ia = null, historial = [], modoReglas = false, ocupado = false;
+
+const nucleos = navigator.hardwareConcurrency || 4;
+const multi = window.crossOriginIsolated;
+estado.textContent += multi
+  ? ` Modo multinúcleo ACTIVADO (${nucleos} núcleos).`
+  : ' Modo 1 núcleo (sube coi-sw.js junto al HTML para ir más rápido).';
+
+$('btnConfig').onclick = () => $('config').hidden = !$('config').hidden;
+
+function burbuja(quien, texto) {
+  const d = document.createElement('div');
+  d.className = 'msg ' + quien;
+  if (quien === 'ia') {
+    const b = document.createElement('b');
+    b.textContent = $('nombre').value || 'IA';
+    d.append(b);
+  }
+  const span = document.createElement('span');
+  span.textContent = texto;
+  d.append(span);
+  chat.append(d);
+  chat.scrollTop = chat.scrollHeight;
+  return span;
+}
+
+function listo() {
+  $('texto').disabled = $('btnEnviar').disabled = false;
+  $('config').hidden = true;
+  $('texto').focus();
+}
+
+// Plan B: respuestas de reglas
+const reglas = [
+  [/hola|buenas|saludos/i, ['¡Hola, viajero!', 'Buenas. ¿Qué necesitas?']],
+  [/espada|arma|hacha/i, ['Mis espadas son las mejores del valle. 50 monedas.', '¿Un arma? Tengo justo lo que buscas.']],
+  [/precio|cuesta|monedas/i, ['Todo tiene su precio, amigo.', 'Barato no es, pero dura para siempre.']],
+  [/adi[oó]s|chao|nos vemos/i, ['Que el fuego te guíe.', 'Vuelve cuando quieras.']],
+];
+function responderReglas(t) {
+  for (const [p, op] of reglas) if (p.test(t)) return op[Math.floor(Math.random() * op.length)];
+  return 'Ajá… cuéntame más.';
+}
+
+async function cargar() {
+  $('btnCargar').disabled = true;
+  historial = [{ role: 'system', content: $('sistema').value }];
+  chat.innerHTML = '';
+  try {
+    estado.textContent = 'Cargando librería…';
+    if (ia) { try { await ia.exit(); } catch (e) {} }
+    const { Wllama } = await import(BASE + 'index.js');
+    ia = new Wllama({ default: BASE + 'wasm/wllama.wasm' });
+
+    estado.textContent = 'Descargando modelo…';
+    await ia.loadModelFromUrl($('modelo').value, {
+      n_ctx: 1024,
+      n_gpu_layers: 0,                 // 0 = todo en el procesador, nada en la GPU
+      n_threads: multi ? Math.min(nucleos, 4) : 1,
+      progressCallback: ({ loaded, total }) => {
+        const pct = total ? Math.round(loaded / total * 100) : 0;
+        barra.style.width = pct + '%';
+        estado.textContent = `Descargando modelo… ${pct}% (${(loaded / 1e6).toFixed(0)} MB)`;
+      }
+    });
+
+    estado.textContent = 'Calentando la IA…';
+    await ia.createChatCompletion({ messages: [...historial, { role: 'user', content: 'hola' }], max_tokens: 1 });
+
+    modoReglas = false;
+    estado.textContent = '¡IA lista! ' + (multi ? `(${Math.min(nucleos, 4)} núcleos)` : '(1 núcleo)');
+    burbuja('ia', 'IA cargada. ¡Háblame!');
+    listo();
+  } catch (e) {
+    console.error(e);
+    modoReglas = true;
+    estado.textContent = 'Error: ' + (e.message || e) + ' — Usando el modo simple de reglas.';
+    burbuja('ia', '¿Qué se te ofrece?');
+    listo();
+  }
+  $('btnCargar').disabled = false;
+}
+$('btnCargar').onclick = cargar;
+
+$('form').onsubmit = async ev => {
+  ev.preventDefault();
+  const t = $('texto').value.trim();
+  if (!t || ocupado) return;
+  $('texto').value = '';
+  burbuja('yo', t);
+
+  if (modoReglas) return void setTimeout(() => burbuja('ia', responderReglas(t)), 400);
+
+  ocupado = true; $('btnEnviar').disabled = true;
+  historial.push({ role: 'user', content: t });
+  if (historial.length > 13) historial.splice(1, historial.length - 7);
+
+  const span = burbuja('ia', 'Pensando');
+  span.className = 'pensando';
+  try {
+    const inicio = performance.now();
+    const r = await ia.createChatCompletion({
+      messages: historial, max_tokens: 80, temperature: 0.5, top_k: 40, top_p: 0.9
+    });
+    const respuesta = (r.choices[0].message.content || '').trim();
+    const seg = (performance.now() - inicio) / 1000;
+    const tokens = r.usage?.completion_tokens || respuesta.split(/\s+/).length;
+    estado.textContent = `Velocidad: ${(tokens / seg).toFixed(1)} palabras/seg aprox. (${seg.toFixed(1)} s)`;
+
+    span.className = 'aparece';
+    span.textContent = respuesta || '...';
+    chat.scrollTop = chat.scrollHeight;
+    historial.push({ role: 'assistant', content: respuesta });
+  } catch (e) {
+    span.className = '';
+    span.textContent = 'Error: ' + (e.message || e);
+  }
+  ocupado = false; $('btnEnviar').disabled = false;
+};
+</script>
+</body>
+</html>
